@@ -1,0 +1,170 @@
+services:
+  mongodb:
+    image: mongo:7.0
+    container_name: medpulse-mongodb
+    restart: unless-stopped
+    ports:
+      - "${MONGO_HOST_PORT:-27018}:27017"
+    environment:
+      MONGO_INITDB_DATABASE: medpulse
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - medpulse-net
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: medpulse-rabbitmq
+    restart: unless-stopped
+    ports:
+      - "${RABBITMQ_AMQP_HOST_PORT:-5673}:5672"
+      - "${RABBITMQ_MGMT_HOST_PORT:-15673}:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: medpulse
+      RABBITMQ_DEFAULT_PASS: medpulse_secret
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - medpulse-net
+
+  minio:
+    image: minio/minio:latest
+    container_name: medpulse-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    ports:
+      - "${MINIO_API_HOST_PORT:-9002}:9000"
+      - "${MINIO_CONSOLE_HOST_PORT:-9003}:9001"
+    environment:
+      MINIO_ROOT_USER: medpulse_minio
+      MINIO_ROOT_PASSWORD: medpulse_minio_secret
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - medpulse-net
+
+  minio-setup:
+    image: minio/minio:latest
+    container_name: medpulse-minio-setup
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set myminio http://minio:9000 medpulse_minio medpulse_minio_secret;
+      mc mb --ignore-existing myminio/telemetry-raw;
+      mc mb --ignore-existing myminio/ml-models;
+      mc mb --ignore-existing myminio/diagnostic-reports;
+      exit 0;
+      "
+    networks:
+      - medpulse-net
+
+  telemetry-producer:
+    build:
+      context: ./telemetry-producer
+      dockerfile: Dockerfile
+    container_name: medpulse-telemetry-producer
+    restart: unless-stopped
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    environment:
+      RABBITMQ_URL: amqp://medpulse:medpulse_secret@rabbitmq:5672/
+      MONGO_URI: mongodb://mongodb:27017/medpulse
+      PRODUCER_MODE: digital_twin
+      EMIT_INTERVAL_SEC: "1.0"
+    volumes:
+      - ./data:/app/data:ro
+    networks:
+      - medpulse-net
+
+  python-ml-worker:
+    build:
+      context: ./worker-core
+      dockerfile: Dockerfile
+    container_name: medpulse-ml-worker
+    restart: unless-stopped
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      RABBITMQ_URL: amqp://medpulse:medpulse_secret@rabbitmq:5672/
+      MONGO_URI: mongodb://mongodb:27017/medpulse
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: medpulse_minio
+      MINIO_SECRET_KEY: medpulse_minio_secret
+    volumes:
+      - ./data:/app/data
+    networks:
+      - medpulse-net
+
+  nextjs-backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: medpulse-backend
+    restart: unless-stopped
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports:
+      - "3001:3001"
+    environment:
+      PORT: "3001"
+      MONGO_URI: mongodb://mongodb:27017/medpulse
+      RABBITMQ_URL: amqp://medpulse:medpulse_secret@rabbitmq:5672/
+      MINIO_ENDPOINT: minio
+      MINIO_PORT: "9000"
+      MINIO_ACCESS_KEY: medpulse_minio
+      MINIO_SECRET_KEY: medpulse_minio_secret
+      CORS_ORIGIN: http://localhost:5173
+    networks:
+      - medpulse-net
+
+  react-frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: medpulse-frontend
+    restart: unless-stopped
+    depends_on:
+      - nextjs-backend
+    ports:
+      - "5173:80"
+    networks:
+      - medpulse-net
+
+volumes:
+  mongo_data:
+  rabbitmq_data:
+  minio_data:
+
+networks:
+  medpulse-net:
+    driver: bridge
