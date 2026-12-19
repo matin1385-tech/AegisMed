@@ -52,9 +52,17 @@ export default function App() {
   const [benchmarks, setBenchmarks] = useState<BenchmarkMetrics>({});
   const [faultSpeed, setFaultSpeed] = useState<number>(0.012);
   const [selectedFault, setSelectedFault] = useState<string>("MRI_COLD_HEAD_DRIFT");
+  const [producerMode, setProducerMode] = useState<"digital_twin" | "benchmark_replay">("digital_twin");
+  const [recentAlerts, setRecentAlerts] = useState<Array<{
+    device_id: string;
+    severity: Severity;
+    health_index: number;
+    timestamp: string;
+    recommendation: string;
+  }>>([]);
   const [statusMsg, setStatusMsg] = useState<string>("");
 
-  // Real-time SSE stream for fleet health matrix
+  // Real-time SSE stream for fleet health matrix & alert feed
   useEffect(() => {
     const es = new EventSource(`${API_BASE}/api/stream/alerts`);
     es.onmessage = (ev) => {
@@ -62,6 +70,9 @@ export default function App() {
         const data = JSON.parse(ev.data);
         if (Array.isArray(data.devices) && data.devices.length > 0) {
           setDevices(data.devices);
+        }
+        if (Array.isArray(data.alerts)) {
+          setRecentAlerts(data.alerts);
         }
       } catch {
         // ignore parse errors
@@ -168,6 +179,16 @@ export default function App() {
     setStatusMsg("Queued C-MAPSS & AI4I 2020 benchmark training on worker-core...");
     await fetch(`${API_BASE}/api/models/train-benchmark`, { method: "POST" });
     setTimeout(fetchBenchmarks, 5000);
+  };
+
+  const switchProducerMode = async (mode: "digital_twin" | "benchmark_replay") => {
+    setProducerMode(mode);
+    setStatusMsg(`Switching telemetry producer mode to ${mode}...`);
+    await fetch(`${API_BASE}/api/simulator/inject-fault`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "set_mode", mode }),
+    });
   };
 
   const alertCount = devices.filter((d) => d.severity !== "NORMAL").length;
@@ -411,6 +432,12 @@ export default function App() {
             >
               Restore Healthy Baseline
             </button>
+            <button
+              onClick={() => switchProducerMode(producerMode === "digital_twin" ? "benchmark_replay" : "digital_twin")}
+              className="px-4 py-2 rounded-lg bg-indigo-600/80 hover:bg-indigo-500 text-sm font-medium transition"
+            >
+              Mode: {producerMode === "digital_twin" ? "Digital Twin" : "Benchmark Replay"}
+            </button>
           </div>
           {statusMsg && <p className="text-xs font-mono text-cyan-300">{statusMsg}</p>}
         </div>
@@ -461,6 +488,34 @@ export default function App() {
             </div>
           </div>
         </div>
+      </section>
+
+      {/* Live Escalated Alert Feed */}
+      <section className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-3">
+        <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-400" /> Live Escalated Alert Stream (SSE)
+        </h3>
+        {recentAlerts.length === 0 ? (
+          <p className="text-xs text-slate-500">
+            No escalated multi-signal alerts in the active window. False-alarm suppression gate is active.
+          </p>
+        ) : (
+          <div className="divide-y divide-slate-800 max-h-56 overflow-y-auto">
+            {recentAlerts.slice(0, 8).map((a, idx) => (
+              <div key={`${a.device_id}-${a.timestamp}-${idx}`} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className={`px-2 py-0.5 rounded border font-semibold ${severityBadge(a.severity)}`}>
+                    {a.severity}
+                  </span>
+                  <span className="font-mono font-semibold text-slate-200">{a.device_id}</span>
+                  <span className="text-slate-400">HI: {a.health_index.toFixed(1)}</span>
+                </div>
+                <span className="text-slate-300 truncate max-w-xl">{a.recommendation}</span>
+                <span className="font-mono text-slate-500">{a.timestamp?.slice(11, 19)}</span>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
     </div>
   );
