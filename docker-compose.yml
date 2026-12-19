@@ -4,7 +4,7 @@ services:
     container_name: medpulse-mongodb
     restart: unless-stopped
     ports:
-      - "27017:27017"
+      - "${MONGO_HOST_PORT:-27018}:27017"
     environment:
       MONGO_INITDB_DATABASE: medpulse
     volumes:
@@ -18,12 +18,12 @@ services:
       - medpulse-net
 
   rabbitmq:
-    image: rabbitmq:3.13-management-alpine
+    image: rabbitmq:3-management-alpine
     container_name: medpulse-rabbitmq
     restart: unless-stopped
     ports:
-      - "5672:5672"
-      - "15672:15672"
+      - "${RABBITMQ_AMQP_HOST_PORT:-5673}:5672"
+      - "${RABBITMQ_MGMT_HOST_PORT:-15673}:15672"
     environment:
       RABBITMQ_DEFAULT_USER: medpulse
       RABBITMQ_DEFAULT_PASS: medpulse_secret
@@ -43,8 +43,8 @@ services:
     restart: unless-stopped
     command: server /data --console-address ":9001"
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "${MINIO_API_HOST_PORT:-9002}:9000"
+      - "${MINIO_CONSOLE_HOST_PORT:-9003}:9001"
     environment:
       MINIO_ROOT_USER: medpulse_minio
       MINIO_ROOT_PASSWORD: medpulse_minio_secret
@@ -59,7 +59,7 @@ services:
       - medpulse-net
 
   minio-setup:
-    image: minio/mc:latest
+    image: minio/minio:latest
     container_name: medpulse-minio-setup
     depends_on:
       minio:
