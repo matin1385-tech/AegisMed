@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Next.js / React
+node_modules/
+.next/
+dist/
+build/
+out/
+*.tsbuildinfo
+
+# Data & Models (downloaded or generated locally)
+data/raw/
+data/processed/
+*.parquet
+*.h5
+*.pt
+*.pkl
+*.joblib
+
+# Environment & OS
+.env
+.env.local
+.DS_Store
+*.log

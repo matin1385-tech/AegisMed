@@ -1,0 +1,80 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --lg-fill: #22d3ee;
+  --lg-corner-shape: squircle;
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+  color: #f1f5f9;
+  background: #020617;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Colourful scene that the glass bends and frosts (marked data-glisse-backdrop). */
+.scene {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  background:
+    radial-gradient(60% 50% at 15% 10%, rgba(34, 211, 238, 0.55), transparent 60%),
+    radial-gradient(55% 45% at 90% 20%, rgba(168, 85, 247, 0.5), transparent 60%),
+    radial-gradient(60% 55% at 70% 95%, rgba(16, 185, 129, 0.45), transparent 60%),
+    radial-gradient(45% 40% at 5% 90%, rgba(244, 63, 94, 0.35), transparent 60%),
+    #050b1f;
+}
+
+.scene::after {
+  content: "";
+  position: absolute;
+  inset: -20%;
+  background:
+    radial-gradient(30% 30% at 40% 40%, rgba(56, 189, 248, 0.25), transparent 70%),
+    radial-gradient(25% 25% at 60% 70%, rgba(250, 204, 21, 0.15), transparent 70%);
+  animation: drift 28s ease-in-out infinite alternate;
+}
+
+@keyframes drift {
+  from { transform: translate3d(-4%, -3%, 0) scale(1); }
+  to   { transform: translate3d(4%, 3%, 0) scale(1.12); }
+}
+
+.app-shell {
+  position: relative;
+  z-index: 1;
+  height: 100%;
+}
+
+.content-pad {
+  padding: 92px 24px 32px;
+  max-width: 1400px;
+  margin: 0 auto;
+}
+
+.card {
+  border-radius: 28px;
+  padding: 20px;
+}
+
+.card-title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  opacity: 0.7;
+  margin-bottom: 12px;
+}
+
+.muted { opacity: 0.65; }
