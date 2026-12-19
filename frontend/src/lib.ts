@@ -1,4 +1,4 @@
-import type { Severity } from "./types";
+import type { DeviceStatus, Severity } from "./types";
 
 export const SEVERITY_META: Record<Severity, { label: string; color: string; emoji: string; blurb: string }> = {
   NORMAL: { label: "Healthy", color: "#34d399", emoji: "✓", blurb: "Operating normally. No action needed." },
@@ -89,3 +89,36 @@ export function timeAgo(iso?: string): string {
   if (s < 3600) return `${Math.floor(s / 60)}m ago`;
   return `${Math.floor(s / 3600)}h ago`;
 }
+
+export const RANK: Record<Severity, number> = { NORMAL: 0, WATCH: 1, ACTION_REQUIRED: 2, CRITICAL: 3 };
+
+/** A device predicted to fail within 48h is treated as "Needs service" at minimum. */
+export function effectiveSeverity(d: DeviceStatus): Severity {
+  if (d.severity !== "NORMAL" && d.rul_hours < 48 && RANK[d.severity] < RANK.ACTION_REQUIRED) {
+    return "ACTION_REQUIRED";
+  }
+  return d.severity;
+}
+
+/** [normalLow, normalHigh, warningLimit?] from the OEM operating ranges in docs/RESEARCH_AND_PHYSICS_SPEC.md */
+export const SENSOR_RANGES: Record<string, [number, number, number?]> = {
+  he_vessel_pressure: [14.7, 16.0, 17.5],
+  coldhead_stage1_temp: [42, 52, 62],
+  coldhead_stage2_temp: [3.9, 4.3, 4.8],
+  compressor_diff_pressure: [180, 210],
+  gradient_water_temp: [18, 24, 28],
+  chiller_vibration_rms: [0.4, 1.8, 4.5],
+  tube_anode_hu_pct: [5, 65, 82],
+  tube_cooling_rate: [1800, 2400],
+  oil_tank_temp: [32, 52, 62],
+  gantry_vib_rms: [0.5, 2.2, 4.5],
+  hv_arc_count: [0, 0, 3],
+  sf6_waveguide_pressure: [30, 34],
+  magnetron_current: [95, 105, 112],
+  target_cooling_temp: [20, 26, 30],
+  mlc_motor_current: [180, 240, 290],
+  airway_pressure_offset: [-0.3, 0.3, 0.8],
+  insp_valve_current: [140, 210, 265],
+  chassis_temp: [26, 36, 42],
+  battery_internal_res: [12, 25, 42],
+};

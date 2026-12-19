@@ -20,6 +20,7 @@ import numpy as np
 import pika
 from pymongo import DESCENDING, MongoClient
 
+from baseline_sim import simulate_healthy_features
 from features import extract_load_normalized_features
 from models import (
     DeviceHealthModel,
@@ -112,12 +113,18 @@ def build_healthy_models() -> dict[str, DeviceHealthModel]:
         },
     }
 
+    simulated = simulate_healthy_features(DEVICE_FEATURE_SCHEMAS)
+    print(f"[Worker] Healthy baseline source: {'digital-twin simulation' if simulated else 'synthetic fallback'}")
+
     for dev_type, feat_names in DEVICE_FEATURE_SCHEMAS.items():
-        cols = [
-            rng.normal(loc=baselines[dev_type][f][0], scale=baselines[dev_type][f][1], size=n_samples)
-            for f in feat_names
-        ]
-        X_healthy = np.column_stack(cols)
+        if simulated is not None and dev_type in simulated:
+            X_healthy = simulated[dev_type]
+        else:
+            cols = [
+                rng.normal(loc=baselines[dev_type][f][0], scale=baselines[dev_type][f][1], size=n_samples)
+                for f in feat_names
+            ]
+            X_healthy = np.column_stack(cols)
         m = DeviceHealthModel(device_type=dev_type, feature_names=feat_names)
         m.fit_healthy_baseline(X_healthy, epochs=12)
         models[dev_type] = m
@@ -148,6 +155,8 @@ def main() -> None:
     history_buffers: dict[str, deque[dict[str, Any]]] = defaultdict(lambda: deque(maxlen=60))
     feature_windows: dict[str, deque[np.ndarray]] = defaultdict(lambda: deque(maxlen=10))
     gates: dict[str, MultiSignalGate] = defaultdict(MultiSignalGate)
+    smoothed_hi: dict[str, float] = {}
+    HI_ALPHA = 0.25  # EMA smoothing: damps sensor noise so the score only moves on real trends
 
     conn = connect_rabbitmq(RABBITMQ_URL)
     channel = conn.channel()
@@ -173,7 +182,12 @@ def main() -> None:
 
             model = models[dev_type]
             seq_win = np.array(feature_windows[dev_id], dtype=np.float64)
-            health_idx, recon_err = model.score_health_index(x_vec, seq_win)
+            raw_hi, recon_err = model.score_health_index(x_vec, seq_win)
+            prev_hi = smoothed_hi.get(dev_id, raw_hi)
+            # Fall fast (fail-safe), recover slowly: a real fault must never be hidden by smoothing.
+            alpha = 0.5 if raw_hi < prev_hi else HI_ALPHA
+            health_idx = round(prev_hi + alpha * (raw_hi - prev_hi), 2)
+            smoothed_hi[dev_id] = health_idx
 
             severity, confirmed_signals = gates[dev_id].evaluate(dev_type, feats, health_idx)
             rul_hours, rul_ci = estimate_rul_with_conformal(health_idx)
@@ -195,6 +209,7 @@ def main() -> None:
                         "model_name": pkt.get("model_name", dev_type),
                         "location": pkt.get("location", "Hospital"),
                         "health_index": health_idx,
+                        "health_index_raw": raw_hi,
                         "reconstruction_error": recon_err,
                         "rul_hours": rul_hours,
                         "rul_ci_hours": rul_ci,

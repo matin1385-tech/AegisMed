@@ -78,10 +78,13 @@ class MedicalDeviceTwin:
         self.tube_temp_c = 36.0
         self.anode_hu_pct = 12.0
 
-    def step(self, dt: float = 1.0) -> dict[str, Any]:
+    def step(self, dt: float = 1.0, hour: float | None = None) -> dict[str, Any]:
+        """Advance the twin one step. `hour` overrides wall-clock time (used to
+        generate healthy baselines that cover the whole daily workload cycle)."""
         self.step_count += 1
         now = datetime.now(timezone.utc)
-        hour = now.hour + now.minute / 60.0
+        if hour is None:
+            hour = now.hour + now.minute / 60.0
         workload = self.circadian_workload(hour)
 
         if self.fault.fault_type is not None:

@@ -1,0 +1,8 @@
+**/node_modules
+**/.venv
+**/dist
+**/.next
+**/__pycache__
+.git
+data
+.agents

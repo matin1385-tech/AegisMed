@@ -69,7 +69,10 @@ class DeviceHealthModel:
         X_scaled = self.scaler.fit_transform(X_healthy)
         self.iso_forest.fit(X_scaled)
         self.baseline_mean = np.mean(X_healthy, axis=0)
-        self.baseline_std = np.maximum(np.std(X_healthy, axis=0), 1e-3)
+        # Floor the spread so near-constant healthy features (e.g. arc counts) can't explode z-scores.
+        self.baseline_std = np.maximum(
+            np.std(X_healthy, axis=0), 0.05 * np.maximum(np.abs(self.baseline_mean), 1.0)
+        )
 
         # Train LSTM Autoencoder on sliding windows of length 5
         n_feat = X_healthy.shape[1]
@@ -114,7 +117,7 @@ class DeviceHealthModel:
                 recon_err = float(torch.mean((t_out - t_in) ** 2).item())
 
         # Z-score magnitude on physical residuals
-        z_scores = np.abs((x_vec - self.baseline_mean) / self.baseline_std)
+        z_scores = np.clip(np.abs((x_vec - self.baseline_mean) / self.baseline_std), 0.0, 8.0)
         rms_z = float(np.sqrt(np.mean(z_scores ** 2)))
         z_penalty = max(0.0, (rms_z - 1.2) * 14.0)
 

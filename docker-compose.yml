@@ -98,8 +98,8 @@ services:
 
   python-ml-worker:
     build:
-      context: ./worker-core
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: worker-core/Dockerfile
     container_name: medpulse-ml-worker
     restart: unless-stopped
     depends_on:

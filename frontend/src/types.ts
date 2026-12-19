@@ -13,6 +13,7 @@ export interface DeviceStatus {
   model_name: string;
   location: string;
   health_index: number;
+  health_index_raw?: number;
   reconstruction_error: number;
   rul_hours: number;
   rul_ci_hours: number;
@@ -53,4 +54,19 @@ export interface BenchmarkMetrics {
       false_alarm_rate: number;
     };
   };
+}
+
+export interface PipelineInfo {
+  devices_reporting: number;
+  devices_total: number;
+  newest_data_age_sec: number | null;
+}
+
+export interface AppAlert {
+  id: string;
+  device_id: string;
+  location: string;
+  severity: Severity;
+  message: string;
+  at: number;
 }

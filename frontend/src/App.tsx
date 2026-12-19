@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Button,
   Dialog,
@@ -35,16 +35,21 @@ import {
   CartesianGrid,
   Line,
   LineChart,
+  ReferenceArea,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from "recharts";
-import type { BenchmarkMetrics, DeviceStatus, Severity, TelemetryPoint } from "./types";
+import type { AppAlert, BenchmarkMetrics, DeviceStatus, PipelineInfo, Severity, TelemetryPoint } from "./types";
 import {
   FAULT_OPTIONS,
+  RANK,
+  SENSOR_RANGES,
   SEVERITY_META,
   TYPE_LABEL,
+  effectiveSeverity,
   formatRul,
   friendly,
   timeAgo,
@@ -68,6 +73,29 @@ const svg = (d: string) => (
 const BoltIcon = () => svg("M13 2 4 14h7l-1 8 9-12h-7z");
 const FlaskIcon = () => svg("M9 3h6M10 3v6l-5 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-9V3");
 const BellIcon = () => svg("M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0");
+
+function beep(kind: "critical" | "warning") {
+  try {
+    const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new Ctx();
+    const pattern = kind === "critical" ? [0, 0.28, 0.56] : [0];
+    pattern.forEach((t) => {
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.type = "square";
+      o.frequency.value = kind === "critical" ? 880 : 620;
+      g.gain.setValueAtTime(0.0001, ctx.currentTime + t);
+      g.gain.exponentialRampToValueAtTime(0.18, ctx.currentTime + t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + t + 0.22);
+      o.connect(g).connect(ctx.destination);
+      o.start(ctx.currentTime + t);
+      o.stop(ctx.currentTime + t + 0.25);
+    });
+    setTimeout(() => ctx.close(), 1500);
+  } catch {
+    /* audio blocked until the user interacts with the page */
+  }
+}
 
 function SeverityPill({ sev }: { sev: Severity }) {
   const m = SEVERITY_META[sev];
@@ -108,19 +136,92 @@ export default function App() {
   const [replayMode, setReplayMode] = useState(false);
   const [toast, setToast] = useState("");
 
+  // Live-connection health, so the user can always tell the screen is really live.
+  const [connected, setConnected] = useState(false);
+  const [pipeline, setPipeline] = useState<PipelineInfo | null>(null);
+  const [lastMsgAt, setLastMsgAt] = useState<number>(0);
+  const [tick, setTick] = useState(0);
+  const [statusOpen, setStatusOpen] = useState(false);
+
+  // Alarms
+  const [alarms, setAlarms] = useState<AppAlert[]>([]);
+  const [criticalQueue, setCriticalQueue] = useState<AppAlert[]>([]);
+  const prevSev = useRef<Record<string, Severity>>({});
+  const [soundOn, setSoundOn] = useState(() => localStorage.getItem("mp_sound") !== "off");
+  const soundRef = useRef(soundOn);
+  const [notifyOn, setNotifyOn] = useState(
+    () => typeof Notification !== "undefined" && Notification.permission === "granted"
+  );
+  const [perfMode, setPerfMode] = useState(() => localStorage.getItem("mp_perf") === "on");
+
+  useEffect(() => {
+    soundRef.current = soundOn;
+    localStorage.setItem("mp_sound", soundOn ? "on" : "off");
+  }, [soundOn]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-glisse-refraction", perfMode ? "off" : "on");
+    localStorage.setItem("mp_perf", perfMode ? "on" : "off");
+  }, [perfMode]);
+
+  useEffect(() => {
+    const t = setInterval(() => setTick((n) => n + 1), 500);
+    return () => clearInterval(t);
+  }, []);
+
+  const raiseAlarms = useCallback((list: DeviceStatus[]) => {
+    const fresh: AppAlert[] = [];
+    list.forEach((d) => {
+      const eff = effectiveSeverity(d);
+      const prev = prevSev.current[d.device_id];
+      prevSev.current[d.device_id] = eff;
+      if (RANK[eff] >= 1 && RANK[eff] > RANK[prev ?? "NORMAL"]) {
+        const when = d.rul_hours < 720 ? ` Predicted time to failure: about ${formatRul(d.rul_hours)} (±${Math.round(d.rul_ci_hours)} h).` : "";
+        fresh.push({
+          id: `${d.device_id}-${eff}-${Date.now()}`,
+          device_id: d.device_id,
+          location: d.location,
+          severity: eff,
+          message: `${d.location} is now "${SEVERITY_META[eff].label}".${when} ${d.recommendation}`,
+          at: Date.now(),
+        });
+      }
+    });
+    if (fresh.length === 0) return;
+    setAlarms((a) => [...fresh, ...a].slice(0, 6));
+    const crit = fresh.filter((f) => f.severity === "CRITICAL");
+    if (crit.length) setCriticalQueue((q) => [...q, ...crit]);
+    if (soundRef.current) beep(crit.length ? "critical" : "warning");
+    if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+      fresh.filter((f) => RANK[f.severity] >= 2).forEach((f) => new Notification(`MedPulse: ${f.device_id}`, { body: f.message }));
+    }
+    // Watch-level toasts disappear by themselves; real problems stay until dismissed.
+    fresh.filter((f) => f.severity === "WATCH").forEach((f) =>
+      setTimeout(() => setAlarms((a) => a.filter((x) => x.id !== f.id)), 12000)
+    );
+  }, []);
+
   useEffect(() => {
     const es = new EventSource(`${API_BASE}/api/stream/alerts`);
+    es.onopen = () => setConnected(true);
+    es.onerror = () => setConnected(false);
     es.onmessage = (ev) => {
       try {
         const data = JSON.parse(ev.data);
-        if (Array.isArray(data.devices) && data.devices.length > 0) setDevices(data.devices);
+        setConnected(true);
+        setLastMsgAt(Date.now());
+        if (data.pipeline) setPipeline(data.pipeline);
+        if (Array.isArray(data.devices) && data.devices.length > 0) {
+          setDevices(data.devices);
+          raiseAlarms(data.devices);
+        }
         if (Array.isArray(data.alerts)) setAlerts(data.alerts);
       } catch {
         /* ignore */
       }
     };
     return () => es.close();
-  }, []);
+  }, [raiseAlarms]);
 
   useEffect(() => {
     if (!selectedId && devices.length > 0) setSelectedId(devices[0].device_id);
@@ -144,7 +245,7 @@ export default function App() {
     };
     setTelemetry([]);
     load();
-    const t = setInterval(load, 2000);
+    const t = setInterval(load, 1000);
     return () => {
       active = false;
       clearInterval(t);
@@ -155,6 +256,40 @@ export default function App() {
   useEffect(() => {
     if (sensorKeys.length && !sensorKeys.includes(sensorKey)) setSensorKey(sensorKeys[0]);
   }, [sensorKeys, sensorKey]);
+
+  const msgAge = lastMsgAt ? (Date.now() - lastMsgAt) / 1000 : null;
+  const dataAge =
+    pipeline?.newest_data_age_sec != null && msgAge != null ? pipeline.newest_data_age_sec + msgAge : null;
+  void tick;
+  const liveState: "live" | "stale" | "offline" = !connected
+    ? "offline"
+    : msgAge != null && msgAge > 8
+    ? "offline"
+    : dataAge != null && dataAge > 15
+    ? "stale"
+    : "live";
+  const LIVE_META = {
+    live: { color: "#34d399", label: "Live" },
+    stale: { color: "#fbbf24", label: "No new data" },
+    offline: { color: "#fb7185", label: "Disconnected" },
+  }[liveState];
+
+  const activeProblems = useMemo(
+    () => devices.filter((d) => RANK[effectiveSeverity(d)] >= 2).sort((a, b) => RANK[effectiveSeverity(b)] - RANK[effectiveSeverity(a)]),
+    [devices]
+  );
+
+  useEffect(() => {
+    document.title = activeProblems.length ? `⚠ ${activeProblems.length} · MedPulse` : "MedPulse PdM";
+  }, [activeProblems.length]);
+
+  const enableNotifications = async (on: boolean) => {
+    if (!on) return setNotifyOn(false);
+    if (typeof Notification === "undefined") return showToast("This browser doesn't support desktop notifications.");
+    const perm = await Notification.requestPermission();
+    setNotifyOn(perm === "granted");
+    if (perm !== "granted") showToast("Notifications were blocked in the browser settings.");
+  };
 
   const faultList = FAULT_OPTIONS[selected?.device_type ?? "MRI"] ?? [];
   useEffect(() => {
@@ -247,6 +382,7 @@ export default function App() {
     [telemetry, sensorKey]
   );
 
+  const range = SENSOR_RANGES[sensorKey];
   const shap = (selected?.shap_drivers ?? []).map((d) => ({ ...d, name: friendly(d.feature) }));
   const meta = selected ? SEVERITY_META[selected.severity] : SEVERITY_META.NORMAL;
   const bm = benchmarks.benchmarks;
@@ -307,15 +443,20 @@ export default function App() {
           </SidebarContent>
 
           <SidebarFooter>
-            <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "6px 8px", fontSize: 13 }}>
-              <span>
-                Replay real datasets
-                <span className="muted" style={{ display: "block", fontSize: 11 }}>
-                  NASA C-MAPSS &amp; AI4I 2020
+            {[
+              { label: "Alert sound", sub: "Beep when a problem appears", checked: soundOn, set: setSoundOn },
+              { label: "Desktop notifications", sub: "Even when this tab is hidden", checked: notifyOn, set: enableNotifications },
+              { label: "Smooth mode", sub: "Turns off glass bending if slow", checked: perfMode, set: setPerfMode },
+              { label: "Replay real datasets", sub: "NASA C-MAPSS & AI4I 2020", checked: replayMode, set: toggleReplay },
+            ].map((r) => (
+              <label key={r.label} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "4px 8px", fontSize: 13 }}>
+                <span>
+                  {r.label}
+                  <span className="muted" style={{ display: "block", fontSize: 11 }}>{r.sub}</span>
                 </span>
-              </span>
-              <Switch aria-label="Replay real benchmark datasets" checked={replayMode} onCheckedChange={toggleReplay} />
-            </label>
+                <Switch aria-label={r.label} checked={r.checked} onCheckedChange={r.set} />
+              </label>
+            ))}
           </SidebarFooter>
         </Sidebar>
 
@@ -331,8 +472,23 @@ export default function App() {
                 subtitle={selected ? `${selected.model_name} · ${selected.device_id}` : undefined}
               />,
               "spacer",
+              <Button key="live" size="sm" onClick={() => setStatusOpen(true)} aria-label={`System status: ${LIVE_META.label}`}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <span
+                    style={{
+                      width: 9,
+                      height: 9,
+                      borderRadius: "50%",
+                      background: LIVE_META.color,
+                      boxShadow: `0 0 8px ${LIVE_META.color}`,
+                    }}
+                  />
+                  {LIVE_META.label}
+                  {liveState === "live" && msgAge != null && <span className="muted">{msgAge < 1 ? "<1s" : `${Math.round(msgAge)}s`}</span>}
+                </span>
+              </Button>,
               [
-                { label: `Alerts (${alerts.length})`, icon: <BellIcon />, onSelect: () => setAlertsOpen(true) },
+                { label: `Problems (${activeProblems.length})`, icon: <BellIcon />, onSelect: () => setAlertsOpen(true), pressed: activeProblems.length > 0 },
                 { label: "Model accuracy", icon: <FlaskIcon />, onSelect: () => setBenchOpen(true) },
                 { label: "Test a fault", icon: <BoltIcon />, onSelect: () => setLabOpen(true), disabled: !selected },
               ],
@@ -347,6 +503,37 @@ export default function App() {
                 </div>
               ) : (
                 <div style={{ display: "grid", gap: 20 }}>
+                  {liveState !== "live" && (
+                    <Glass className="card" tint={liveState === "offline" ? "rgba(251,113,133,0.35)" : "rgba(251,191,36,0.3)"} style={{ borderRadius: 24, padding: "14px 20px" }} role="alert">
+                      <b>{liveState === "offline" ? "Connection lost." : "Sensors stopped sending data."}</b>{" "}
+                      What you see may be out of date. {liveState === "offline" ? "Reconnecting automatically…" : "Check the telemetry producer and worker."}
+                    </Glass>
+                  )}
+
+                  {activeProblems.length > 0 && (
+                    <Glass className="card" tint="rgba(251,113,133,0.22)" style={{ borderRadius: 28 }} role="alert">
+                      <div className="card-title" style={{ color: "#fecdd3", opacity: 1 }}>
+                        {activeProblems.length} device{activeProblems.length > 1 ? "s" : ""} predicted to fail
+                      </div>
+                      <div style={{ display: "grid", gap: 10 }}>
+                        {activeProblems.map((d) => {
+                          const sev = effectiveSeverity(d);
+                          return (
+                            <div key={d.device_id} style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                              <SeverityPill sev={sev} />
+                              <b>{d.location}</b>
+                              <span className="muted" style={{ fontSize: 13 }}>
+                                fails in about {formatRul(d.rul_hours)} (±{Math.round(d.rul_ci_hours)} h)
+                              </span>
+                              <span style={{ flex: 1 }} />
+                              <Button size="sm" onClick={() => setSelectedId(d.device_id)}>Open</Button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </Glass>
+                  )}
+
                   {/* Fleet summary */}
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(190px,1fr))", gap: 16 }}>
                     {[
@@ -465,11 +652,34 @@ export default function App() {
                         <ResponsiveContainer width="100%" height="100%">
                           <LineChart data={chartData}>
                             <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.1)" />
+                            {chartView === "health" ? (
+                              <>
+                                <ReferenceArea y1={75} y2={100} fill="#34d399" fillOpacity={0.12} />
+                                <ReferenceArea y1={45} y2={75} fill="#fbbf24" fillOpacity={0.1} />
+                                <ReferenceArea y1={0} y2={45} fill="#fb7185" fillOpacity={0.12} />
+                              </>
+                            ) : range ? (
+                              <>
+                                <ReferenceArea y1={range[0]} y2={range[1]} fill="#34d399" fillOpacity={0.14} />
+                                {range[2] != null && (
+                                  <ReferenceLine y={range[2]} stroke="#fbbf24" strokeDasharray="5 4" label={{ value: "warning limit", fill: "#fbbf24", fontSize: 11, position: "insideTopRight" }} />
+                                )}
+                              </>
+                            ) : null}
                             <XAxis dataKey="time" stroke="rgba(255,255,255,0.5)" fontSize={11} />
                             <YAxis
                               stroke="rgba(255,255,255,0.5)"
                               fontSize={11}
-                              domain={chartView === "health" ? [0, 100] : ["auto", "auto"]}
+                              domain={
+                                chartView === "health"
+                                  ? [0, 100]
+                                  : range
+                                  ? [
+                                      (m: number) => Math.min(m, range[0]),
+                                      (m: number) => Math.max(m, range[2] ?? range[1]),
+                                    ]
+                                  : ["auto", "auto"]
+                              }
                             />
                             <Tooltip contentStyle={tooltipStyle} />
                             <Line
@@ -484,6 +694,13 @@ export default function App() {
                           </LineChart>
                         </ResponsiveContainer>
                       </div>
+                      <p className="muted" style={{ fontSize: 12, margin: "10px 0 0", lineHeight: 1.5 }}>
+                        {chartView === "health"
+                          ? "Green = healthy (75–100), amber = watch, red = act. The score is smoothed, so small wiggles are normal; worry when it keeps falling."
+                          : range
+                          ? "Green zone = normal range from the manufacturer's specs. Wiggles inside it are normal; act when the line leaves the zone and stays out."
+                          : "Raw sensor reading over the last minute."}
+                      </p>
                     </Glass>
 
                     <Glass className="card" style={{ minWidth: 0 }}>
@@ -534,6 +751,85 @@ export default function App() {
         </SidebarInset>
       </SidebarProvider>
 
+      {/* Alarm toasts */}
+      <div style={{ position: "fixed", top: 80, left: "50%", transform: "translateX(-50%)", zIndex: 20, display: "grid", gap: 10, width: "min(560px, 92vw)" }}>
+        {alarms.map((a) => (
+          <Glass
+            key={a.id}
+            role="alert"
+            tint={`${SEVERITY_META[a.severity].color}55`}
+            style={{ borderRadius: 24, padding: "14px 16px", display: "grid", gap: 8 }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <SeverityPill sev={a.severity} />
+              <b style={{ flex: 1 }}>{a.device_id}</b>
+              <Button size="sm" onClick={() => { setSelectedId(a.device_id); setAlarms((x) => x.filter((t) => t.id !== a.id)); }}>View</Button>
+              <Button size="sm" aria-label="Dismiss" onClick={() => setAlarms((x) => x.filter((t) => t.id !== a.id))}>✕</Button>
+            </div>
+            <div style={{ fontSize: 13, lineHeight: 1.45 }}>{a.message}</div>
+          </Glass>
+        ))}
+      </div>
+
+      <Dialog
+        open={criticalQueue.length > 0}
+        dismissible={false}
+        onOpenChange={() => {}}
+        title={criticalQueue[0] ? `CRITICAL: ${criticalQueue[0].device_id}` : ""}
+        description={criticalQueue[0]?.message}
+        actions={
+          <>
+            <Button onClick={() => setCriticalQueue((q) => q.slice(1))}>Acknowledge</Button>
+            <Button
+              variant="filled"
+              destructive
+              onClick={() => {
+                if (criticalQueue[0]) setSelectedId(criticalQueue[0].device_id);
+                setCriticalQueue((q) => q.slice(1));
+              }}
+            >
+              Open device
+            </Button>
+          </>
+        }
+      />
+
+      {/* System status */}
+      <Modal open={statusOpen} onOpenChange={setStatusOpen} size="md" title="Is it working?" footer={<Button onClick={() => setStatusOpen(false)}>Close</Button>}>
+        <div style={{ display: "grid", gap: 14, fontSize: 14 }}>
+          {[
+            {
+              ok: connected && (msgAge ?? 99) <= 8,
+              name: "Browser ↔ server connection",
+              detail: connected ? `Last update received ${msgAge != null ? msgAge.toFixed(1) : "–"} s ago` : "Disconnected, retrying…",
+            },
+            {
+              ok: dataAge != null && dataAge <= 15,
+              name: "Fresh sensor data",
+              detail: dataAge != null ? `Newest reading is ${dataAge.toFixed(1)} s old` : "No data yet",
+            },
+            {
+              ok: !!pipeline && pipeline.devices_reporting === pipeline.devices_total && pipeline.devices_total > 0,
+              name: "Devices reporting",
+              detail: pipeline ? `${pipeline.devices_reporting} of ${pipeline.devices_total} sent data in the last 15 s` : "–",
+            },
+          ].map((c) => (
+            <div key={c.name} style={{ display: "flex", gap: 12, alignItems: "center" }}>
+              <span style={{ width: 12, height: 12, borderRadius: "50%", background: c.ok ? "#34d399" : "#fb7185", boxShadow: `0 0 8px ${c.ok ? "#34d399" : "#fb7185"}` }} />
+              <div>
+                <b>{c.name}</b>
+                <div className="muted" style={{ fontSize: 12 }}>{c.detail}</div>
+              </div>
+            </div>
+          ))}
+          <p className="muted" style={{ margin: 0, fontSize: 12, lineHeight: 1.6 }}>
+            Quick self-check: the “Live” badge counts seconds since the last update and should stay under ~2 s. Sensor
+            values should change every second. If the badge turns amber or red, the data on screen is stale.
+            Test the whole alarm chain any time with <b>Test a fault</b>.
+          </p>
+        </div>
+      </Modal>
+
       {/* Fault lab */}
       <Modal
         open={labOpen}
@@ -579,7 +875,7 @@ export default function App() {
       />
 
       {/* Alerts */}
-      <Sheet open={alertsOpen} onOpenChange={setAlertsOpen} title="Recent alerts" closeButton snapPoints={[0.5, 0.9]}>
+      <Sheet open={alertsOpen} onOpenChange={setAlertsOpen} title="Alert history" closeButton snapPoints={[0.5, 0.9]}>
         <div style={{ padding: "8px 20px 24px", display: "grid", gap: 10 }}>
           {alerts.length === 0 ? (
             <p className="muted">No alerts. The false-alarm filter only raises one when several related sensors agree.</p>
