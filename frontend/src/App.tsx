@@ -1,15 +1,34 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  Activity,
-  AlertTriangle,
-  CheckCircle2,
-  Cpu,
-  FlaskConical,
-  HeartPulse,
-  RefreshCw,
-  ShieldAlert,
-  Zap,
-} from "lucide-react";
+  Button,
+  Dialog,
+  Glass,
+  Modal,
+  Progress,
+  ScrollArea,
+  SegmentedControl,
+  Select,
+  Sheet,
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarHeader,
+  SidebarInset,
+  SidebarMenu,
+  SidebarMenuBadge,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+  SidebarTrigger,
+  Slider,
+  Spinner,
+  Switch,
+  Toolbar,
+  ToolbarTitle,
+} from "glisse";
 import {
   Bar,
   BarChart,
@@ -22,501 +41,602 @@ import {
   YAxis,
 } from "recharts";
 import type { BenchmarkMetrics, DeviceStatus, Severity, TelemetryPoint } from "./types";
+import {
+  FAULT_OPTIONS,
+  SEVERITY_META,
+  TYPE_LABEL,
+  formatRul,
+  friendly,
+  timeAgo,
+} from "./lib";
 
 const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:3001";
 
-const FAULT_OPTIONS: Record<string, string[]> = {
-  MRI: ["MRI_COLD_HEAD_DRIFT", "MRI_CHILLER_DEGRADATION"],
-  CT: ["CT_TUBE_COOLING_FAILURE", "CT_GANTRY_BEARING_WEAR", "CT_HV_ARCING"],
-  LINAC: ["LINAC_RF_DRIFT"],
-  VENTILATOR: ["VENT_VALVE_DRIFT", "VENT_BATTERY_DEGRADATION"],
-};
+interface AlertItem {
+  device_id: string;
+  severity: Severity;
+  health_index: number;
+  timestamp: string;
+  recommendation: string;
+}
 
-function severityBadge(sev: Severity): string {
-  switch (sev) {
-    case "CRITICAL":
-      return "bg-rose-500/20 text-rose-300 border-rose-500/50";
-    case "ACTION_REQUIRED":
-      return "bg-amber-500/20 text-amber-300 border-amber-500/50";
-    case "WATCH":
-      return "bg-sky-500/20 text-sky-300 border-sky-500/50";
-    default:
-      return "bg-emerald-500/15 text-emerald-300 border-emerald-500/40";
-  }
+const svg = (d: string) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d={d} />
+  </svg>
+);
+const BoltIcon = () => svg("M13 2 4 14h7l-1 8 9-12h-7z");
+const FlaskIcon = () => svg("M9 3h6M10 3v6l-5 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-9V3");
+const BellIcon = () => svg("M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0");
+
+function SeverityPill({ sev }: { sev: Severity }) {
+  const m = SEVERITY_META[sev];
+  return (
+    <span
+      style={{
+        color: m.color,
+        background: `${m.color}22`,
+        border: `1px solid ${m.color}55`,
+        borderRadius: 999,
+        padding: "2px 10px",
+        fontSize: 12,
+        fontWeight: 600,
+        whiteSpace: "nowrap",
+      }}
+    >
+      {m.label}
+    </span>
+  );
 }
 
 export default function App() {
   const [devices, setDevices] = useState<DeviceStatus[]>([]);
-  const [selectedId, setSelectedId] = useState<string>("MRI-SIEMENS-01");
+  const [alerts, setAlerts] = useState<AlertItem[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryPoint[]>([]);
+  const [chartView, setChartView] = useState<string>("health");
+  const [sensorKey, setSensorKey] = useState<string>("");
   const [benchmarks, setBenchmarks] = useState<BenchmarkMetrics>({});
-  const [faultSpeed, setFaultSpeed] = useState<number>(0.012);
-  const [selectedFault, setSelectedFault] = useState<string>("MRI_COLD_HEAD_DRIFT");
-  const [producerMode, setProducerMode] = useState<"digital_twin" | "benchmark_replay">("digital_twin");
-  const [recentAlerts, setRecentAlerts] = useState<Array<{
-    device_id: string;
-    severity: Severity;
-    health_index: number;
-    timestamp: string;
-    recommendation: string;
-  }>>([]);
-  const [statusMsg, setStatusMsg] = useState<string>("");
 
-  // Real-time SSE stream for fleet health matrix & alert feed
+  const [labOpen, setLabOpen] = useState(false);
+  const [benchOpen, setBenchOpen] = useState(false);
+  const [alertsOpen, setAlertsOpen] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [selectedFault, setSelectedFault] = useState("");
+  const [faultSpeed, setFaultSpeed] = useState(30);
+  const [training, setTraining] = useState(false);
+  const [replayMode, setReplayMode] = useState(false);
+  const [toast, setToast] = useState("");
+
   useEffect(() => {
     const es = new EventSource(`${API_BASE}/api/stream/alerts`);
     es.onmessage = (ev) => {
       try {
         const data = JSON.parse(ev.data);
-        if (Array.isArray(data.devices) && data.devices.length > 0) {
-          setDevices(data.devices);
-        }
-        if (Array.isArray(data.alerts)) {
-          setRecentAlerts(data.alerts);
-        }
+        if (Array.isArray(data.devices) && data.devices.length > 0) setDevices(data.devices);
+        if (Array.isArray(data.alerts)) setAlerts(data.alerts);
       } catch {
-        // ignore parse errors
+        /* ignore */
       }
     };
     return () => es.close();
   }, []);
 
-  // Poll selected device telemetry
   useEffect(() => {
-    if (!selectedId) return;
+    if (!selectedId && devices.length > 0) setSelectedId(devices[0].device_id);
+  }, [devices, selectedId]);
+
+  const selected = useMemo(
+    () => devices.find((d) => d.device_id === selectedId) ?? devices[0],
+    [devices, selectedId]
+  );
+
+  useEffect(() => {
+    if (!selected) return;
     let active = true;
-    const loadTelemetry = async () => {
+    const load = async () => {
       try {
-        const res = await fetch(`${API_BASE}/api/devices/${selectedId}/telemetry?limit=60`);
-        if (res.ok && active) {
-          const json = await res.json();
-          setTelemetry(json.telemetry || []);
-        }
+        const res = await fetch(`${API_BASE}/api/devices/${selected.device_id}/telemetry?limit=60`);
+        if (res.ok && active) setTelemetry((await res.json()).telemetry || []);
       } catch {
-        // backend may still be starting
+        /* backend starting */
       }
     };
-    loadTelemetry();
-    const id = setInterval(loadTelemetry, 2000);
+    setTelemetry([]);
+    load();
+    const t = setInterval(load, 2000);
     return () => {
       active = false;
-      clearInterval(id);
+      clearInterval(t);
     };
-  }, [selectedId]);
+  }, [selected?.device_id]);
 
-  // Fetch benchmark metrics on mount
+  const sensorKeys = useMemo(() => Object.keys(selected?.latest_sensors ?? {}), [selected?.device_id]);
+  useEffect(() => {
+    if (sensorKeys.length && !sensorKeys.includes(sensorKey)) setSensorKey(sensorKeys[0]);
+  }, [sensorKeys, sensorKey]);
+
+  const faultList = FAULT_OPTIONS[selected?.device_type ?? "MRI"] ?? [];
+  useEffect(() => {
+    if (faultList.length && !faultList.some((f) => f.value === selectedFault)) {
+      setSelectedFault(faultList[0].value);
+    }
+  }, [selected?.device_type]);
+
   const fetchBenchmarks = async () => {
     try {
       const res = await fetch(`${API_BASE}/api/models/train-benchmark`);
       if (res.ok) setBenchmarks(await res.json());
     } catch {
-      // ignore
+      /* ignore */
     }
   };
-
   useEffect(() => {
     fetchBenchmarks();
   }, []);
 
-  const selectedDevice = useMemo(
-    () => devices.find((d) => d.device_id === selectedId) || devices[0],
-    [devices, selectedId]
-  );
+  const showToast = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(""), 4500);
+  };
 
-  useEffect(() => {
-    if (selectedDevice) {
-      const opts = FAULT_OPTIONS[selectedDevice.device_type] || [];
-      if (opts.length && !opts.includes(selectedFault)) {
-        setSelectedFault(opts[0]);
-      }
-    }
-  }, [selectedDevice?.device_type]);
-
-  const chartData = useMemo(() => {
-    return telemetry.map((pt, idx) => ({
-      idx,
-      time: pt.timestamp ? pt.timestamp.slice(11, 19) : `${idx}`,
-      health_index: pt.health_index,
-      recon_error: Number((pt.reconstruction_error * 100).toFixed(2)),
-      ...pt.sensors,
-    }));
-  }, [telemetry]);
-
-  const sensorKeys = useMemo(() => {
-    if (!selectedDevice?.latest_sensors) return [];
-    return Object.keys(selectedDevice.latest_sensors).slice(0, 3);
-  }, [selectedDevice]);
+  const post = (body: Record<string, unknown>) =>
+    fetch(`${API_BASE}/api/simulator/inject-fault`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
 
   const injectFault = async () => {
-    if (!selectedDevice) return;
-    setStatusMsg(`Injecting ${selectedFault} on ${selectedDevice.device_id}...`);
-    await fetch(`${API_BASE}/api/simulator/inject-fault`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "inject_fault",
-        device_id: selectedDevice.device_id,
-        fault_type: selectedFault,
-        speed: faultSpeed,
-      }),
+    if (!selected) return;
+    setConfirmOpen(false);
+    setLabOpen(false);
+    await post({
+      action: "inject_fault",
+      device_id: selected.device_id,
+      fault_type: selectedFault,
+      speed: faultSpeed / 2500,
     });
+    showToast(`Simulating "${selectedFault.replace(/_/g, " ").toLowerCase()}" on ${selected.device_id}. Watch the health score fall.`);
   };
 
-  const clearFault = async () => {
-    if (!selectedDevice) return;
-    setStatusMsg(`Clearing fault on ${selectedDevice.device_id}...`);
-    await fetch(`${API_BASE}/api/simulator/inject-fault`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "clear_fault",
-        device_id: selectedDevice.device_id,
-      }),
-    });
+  const restore = async () => {
+    if (!selected) return;
+    await post({ action: "clear_fault", device_id: selected.device_id });
+    showToast(`${selected.device_id} restored to a healthy baseline.`);
   };
 
-  const triggerBenchmarkTrain = async () => {
-    setStatusMsg("Queued C-MAPSS & AI4I 2020 benchmark training on worker-core...");
+  const toggleReplay = async (on: boolean) => {
+    setReplayMode(on);
+    await post({ action: "set_mode", mode: on ? "benchmark_replay" : "digital_twin" });
+    showToast(on ? "Replaying real NASA / AI4I benchmark data." : "Back to the live hospital simulation.");
+  };
+
+  const train = async () => {
+    setTraining(true);
     await fetch(`${API_BASE}/api/models/train-benchmark`, { method: "POST" });
-    setTimeout(fetchBenchmarks, 5000);
+    setTimeout(async () => {
+      await fetchBenchmarks();
+      setTraining(false);
+    }, 8000);
   };
 
-  const switchProducerMode = async (mode: "digital_twin" | "benchmark_replay") => {
-    setProducerMode(mode);
-    setStatusMsg(`Switching telemetry producer mode to ${mode}...`);
-    await fetch(`${API_BASE}/api/simulator/inject-fault`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "set_mode", mode }),
+  const groups = useMemo(() => {
+    const g: Record<string, DeviceStatus[]> = {};
+    devices.forEach((d) => (g[d.device_type] ||= []).push(d));
+    return g;
+  }, [devices]);
+
+  const counts = useMemo(() => {
+    const c = { total: devices.length, ok: 0, attention: 0, critical: 0 };
+    devices.forEach((d) => {
+      if (d.severity === "NORMAL") c.ok++;
+      else if (d.severity === "CRITICAL") c.critical++;
+      else c.attention++;
     });
-  };
+    return c;
+  }, [devices]);
 
-  const alertCount = devices.filter((d) => d.severity !== "NORMAL").length;
+  const chartData = useMemo(
+    () =>
+      telemetry.map((pt, i) => ({
+        time: pt.timestamp ? pt.timestamp.slice(11, 19) : String(i),
+        health: pt.health_index,
+        sensor: pt.sensors?.[sensorKey],
+      })),
+    [telemetry, sensorKey]
+  );
+
+  const shap = (selected?.shap_drivers ?? []).map((d) => ({ ...d, name: friendly(d.feature) }));
+  const meta = selected ? SEVERITY_META[selected.severity] : SEVERITY_META.NORMAL;
+  const bm = benchmarks.benchmarks;
+
+  const tooltipStyle = {
+    background: "rgba(15,23,42,0.85)",
+    border: "1px solid rgba(255,255,255,0.15)",
+    borderRadius: 12,
+    fontSize: 12,
+  };
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 p-6 space-y-6">
-      {/* Header */}
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
-        <div className="flex items-center gap-3">
-          <div className="p-2.5 rounded-xl bg-cyan-500/15 border border-cyan-500/30">
-            <HeartPulse className="w-7 h-7 text-cyan-400" />
-          </div>
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight">MedPulse PdM</h1>
-            <p className="text-sm text-slate-400">
-              Clinical Engineering Command Center — Physics-Informed PHM &amp; Multi-Signal Anomaly Detection
-            </p>
-          </div>
-        </div>
+    <div data-theme="dark" className="app-shell">
+      <div className="scene" data-glisse-backdrop="" aria-hidden="true" />
 
-        <div className="flex items-center gap-3">
-          <span className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs font-mono">
-            Fleet: {devices.length} Active Units
-          </span>
-          <span
-            className={`px-3 py-1.5 rounded-lg border text-xs font-mono ${
-              alertCount > 0
-                ? "bg-amber-500/15 text-amber-300 border-amber-500/40"
-                : "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
-            }`}
-          >
-            {alertCount > 0 ? `${alertCount} Escalated Alerts` : "All Systems Nominal"}
-          </span>
-        </div>
-      </header>
-
-      {/* Fleet Health Matrix */}
-      <section>
-        <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-400 mb-3 flex items-center gap-2">
-          <Activity className="w-4 h-4 text-cyan-400" /> Fleet Health Matrix
-        </h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {devices.map((dev) => {
-            const isSelected = dev.device_id === selectedDevice?.device_id;
-            return (
-              <button
-                key={dev.device_id}
-                onClick={() => setSelectedId(dev.device_id)}
-                className={`text-left p-4 rounded-xl border transition-all ${
-                  isSelected
-                    ? "bg-slate-900 border-cyan-500/70 ring-1 ring-cyan-500/40"
-                    : "bg-slate-900/60 border-slate-800 hover:border-slate-700"
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2 mb-2">
-                  <span className="font-mono text-sm font-semibold text-slate-100">{dev.device_id}</span>
-                  <span className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${severityBadge(dev.severity)}`}>
-                    {dev.severity}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-400 truncate mb-3">{dev.model_name}</p>
-
-                <div className="flex items-end justify-between">
-                  <div>
-                    <div className="text-[11px] text-slate-500">Health Index</div>
-                    <div
-                      className={`text-2xl font-bold font-mono ${
-                        dev.health_index < 45
-                          ? "text-rose-400"
-                          : dev.health_index < 75
-                          ? "text-amber-400"
-                          : "text-emerald-400"
-                      }`}
-                    >
-                      {dev.health_index.toFixed(1)}
-                    </div>
-                  </div>
-                  <div className="text-right">
-                    <div className="text-[11px] text-slate-500">Conformal RUL</div>
-                    <div className="text-sm font-mono text-slate-200">
-                      {dev.rul_hours}h <span className="text-slate-400">± {dev.rul_ci_hours}h</span>
-                    </div>
-                  </div>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* Main Inspector + SHAP Root Cause */}
-      {selectedDevice && (
-        <section className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* Telemetry & Anomaly Inspector */}
-          <div className="lg:col-span-2 bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-lg font-semibold flex items-center gap-2">
-                  <Cpu className="w-5 h-5 text-cyan-400" />
-                  {selectedDevice.device_id} — Multi-Sensor Telemetry &amp; Health Decay
-                </h3>
-                <p className="text-xs text-slate-400">
-                  {selectedDevice.location} • Workload Factor: {(selectedDevice.workload_factor * 100).toFixed(0)}%
-                </p>
+      <SidebarProvider>
+        <Sidebar
+          collapsible="offcanvas"
+          value={selected?.device_id ?? null}
+          onValueChange={(v) => v && setSelectedId(v)}
+        >
+          <SidebarHeader>
+            <div style={{ padding: "6px 8px" }}>
+              <div style={{ fontSize: 18, fontWeight: 700 }}>MedPulse</div>
+              <div className="muted" style={{ fontSize: 12 }}>
+                Hospital equipment health
               </div>
-              <span className="text-xs font-mono text-slate-400">
-                Autoencoder Recon Error: {selectedDevice.reconstruction_error.toFixed(4)}
+            </div>
+          </SidebarHeader>
+
+          <SidebarContent>
+            {Object.entries(groups).map(([type, list]) => (
+              <SidebarGroup key={type}>
+                <SidebarGroupLabel>{TYPE_LABEL[type] ?? type}</SidebarGroupLabel>
+                <SidebarGroupContent>
+                  <SidebarMenu>
+                    {list.map((d) => (
+                      <SidebarMenuItem key={d.device_id}>
+                        <SidebarMenuButton value={d.device_id} tooltip={d.device_id}>
+                          <span
+                            style={{
+                              width: 9,
+                              height: 9,
+                              borderRadius: "50%",
+                              background: SEVERITY_META[d.severity].color,
+                              flex: "none",
+                            }}
+                          />
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{d.location}</span>
+                        </SidebarMenuButton>
+                        <SidebarMenuBadge>{Math.round(d.health_index)}</SidebarMenuBadge>
+                      </SidebarMenuItem>
+                    ))}
+                  </SidebarMenu>
+                </SidebarGroupContent>
+              </SidebarGroup>
+            ))}
+          </SidebarContent>
+
+          <SidebarFooter>
+            <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "6px 8px", fontSize: 13 }}>
+              <span>
+                Replay real datasets
+                <span className="muted" style={{ display: "block", fontSize: 11 }}>
+                  NASA C-MAPSS &amp; AI4I 2020
+                </span>
               </span>
-            </div>
+              <Switch aria-label="Replay real benchmark datasets" checked={replayMode} onCheckedChange={toggleReplay} />
+            </label>
+          </SidebarFooter>
+        </Sidebar>
 
-            <div className="h-60">
-              <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={chartData}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                  <XAxis dataKey="time" stroke="#64748b" fontSize={11} />
-                  <YAxis domain={[0, 100]} stroke="#64748b" fontSize={11} />
-                  <Tooltip
-                    contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155", fontSize: "12px" }}
-                  />
-                  <Line type="monotone" dataKey="health_index" name="Health Index (0-100)" stroke="#22d3ee" strokeWidth={2.5} dot={false} />
-                  <Line type="monotone" dataKey="recon_error" name="AE Recon Error (x100)" stroke="#f43f5e" strokeWidth={1.8} dot={false} />
-                </LineChart>
-              </ResponsiveContainer>
-            </div>
+        <SidebarInset style={{ position: "relative", height: "100%" }}>
+          <Toolbar
+            aria-label="Command center"
+            style={{ position: "absolute", top: 14, left: 16, right: 16, zIndex: 5 }}
+            items={[
+              <SidebarTrigger key="trig" />,
+              <ToolbarTitle
+                key="title"
+                title={selected ? selected.location : "Loading fleet…"}
+                subtitle={selected ? `${selected.model_name} · ${selected.device_id}` : undefined}
+              />,
+              "spacer",
+              [
+                { label: `Alerts (${alerts.length})`, icon: <BellIcon />, onSelect: () => setAlertsOpen(true) },
+                { label: "Model accuracy", icon: <FlaskIcon />, onSelect: () => setBenchOpen(true) },
+                { label: "Test a fault", icon: <BoltIcon />, onSelect: () => setLabOpen(true), disabled: !selected },
+              ],
+            ]}
+          />
 
-            <div className="h-52">
-              <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={chartData}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                  <XAxis dataKey="time" stroke="#64748b" fontSize={11} />
-                  <YAxis stroke="#64748b" fontSize={11} />
-                  <Tooltip
-                    contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155", fontSize: "12px" }}
-                  />
-                  {sensorKeys.map((key, idx) => (
-                    <Line
-                      key={key}
-                      type="monotone"
-                      dataKey={key}
-                      stroke={["#34d399", "#fbbf24", "#a78bfa"][idx % 3]}
-                      strokeWidth={2}
-                      dot={false}
-                    />
-                  ))}
-                </LineChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          {/* Root-Cause & Maintenance Action Card */}
-          <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4 flex flex-col justify-between">
-            <div className="space-y-4">
-              <h3 className="text-lg font-semibold flex items-center gap-2">
-                <ShieldAlert className="w-5 h-5 text-amber-400" /> Root-Cause Attribution (SHAP)
-              </h3>
-
-              <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 text-sm">
-                <div className="flex items-center gap-2 font-semibold mb-1">
-                  {selectedDevice.severity === "NORMAL" ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                  ) : (
-                    <AlertTriangle className="w-4 h-4 text-amber-400" />
-                  )}
-                  Clinical Action Recommendation
+          <ScrollArea bar={76} style={{ height: "100%" }}>
+            <div className="content-pad">
+              {!selected ? (
+                <div style={{ display: "flex", justifyContent: "center", padding: 80 }}>
+                  <Spinner size="lg" aria-label="Loading fleet" />
                 </div>
-                <p className="text-slate-300 text-xs leading-relaxed">{selectedDevice.recommendation}</p>
-              </div>
+              ) : (
+                <div style={{ display: "grid", gap: 20 }}>
+                  {/* Fleet summary */}
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(190px,1fr))", gap: 16 }}>
+                    {[
+                      { k: "Devices monitored", v: counts.total, c: "#e2e8f0" },
+                      { k: "Healthy", v: counts.ok, c: SEVERITY_META.NORMAL.color },
+                      { k: "Need attention", v: counts.attention, c: SEVERITY_META.ACTION_REQUIRED.color },
+                      { k: "Critical", v: counts.critical, c: SEVERITY_META.CRITICAL.color },
+                    ].map((s) => (
+                      <Glass key={s.k} className="card" style={{ borderRadius: 28 }}>
+                        <div className="muted" style={{ fontSize: 13 }}>{s.k}</div>
+                        <div style={{ fontSize: 40, fontWeight: 700, color: s.c, lineHeight: 1.1 }}>{s.v}</div>
+                      </Glass>
+                    ))}
+                  </div>
 
-              {selectedDevice.confirmed_signals.length > 0 && (
-                <div className="text-xs">
-                  <span className="text-slate-400">Multi-Signal Gate Confirmed: </span>
-                  <span className="font-mono text-amber-300">
-                    {selectedDevice.confirmed_signals.join(", ")}
-                  </span>
+                  {/* Selected device status */}
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(320px,1fr))", gap: 20 }}>
+                    <Glass className="card">
+                      <div className="card-title">Health right now</div>
+                      <div style={{ display: "flex", alignItems: "baseline", gap: 12, flexWrap: "wrap" }}>
+                        <span style={{ fontSize: 64, fontWeight: 700, color: meta.color, lineHeight: 1 }}>
+                          {Math.round(selected.health_index)}
+                        </span>
+                        <span className="muted">/ 100</span>
+                        <SeverityPill sev={selected.severity} />
+                      </div>
+                      <div style={{ margin: "14px 0 6px" }}>
+                        <Progress aria-label="Health score" value={selected.health_index} max={100} />
+                      </div>
+                      <p style={{ fontSize: 14, margin: "10px 0 0" }}>{meta.blurb}</p>
+
+                      <div style={{ display: "flex", gap: 24, marginTop: 18, flexWrap: "wrap" }}>
+                        <div>
+                          <div className="muted" style={{ fontSize: 12 }}>Estimated time to failure</div>
+                          <div style={{ fontSize: 22, fontWeight: 600 }}>{formatRul(selected.rul_hours)}</div>
+                          <div className="muted" style={{ fontSize: 12 }}>± {Math.round(selected.rul_ci_hours)} h confidence</div>
+                        </div>
+                        <div>
+                          <div className="muted" style={{ fontSize: 12 }}>Clinical workload</div>
+                          <div style={{ fontSize: 22, fontWeight: 600 }}>{Math.round(selected.workload_factor * 100)}%</div>
+                          <div className="muted" style={{ fontSize: 12 }}>used to avoid false alarms</div>
+                        </div>
+                      </div>
+
+                      {selected.active_fault_injected && (
+                        <div style={{ marginTop: 16 }}>
+                          <Button size="sm" onClick={restore}>Restore healthy baseline</Button>
+                          <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+                            Simulating: {selected.active_fault_injected.replace(/_/g, " ").toLowerCase()}
+                          </div>
+                        </div>
+                      )}
+                    </Glass>
+
+                    <Glass className="card">
+                      <div className="card-title">What should we do?</div>
+                      <p style={{ fontSize: 16, lineHeight: 1.5, margin: 0 }}>{selected.recommendation}</p>
+                      {selected.confirmed_signals.length > 0 && (
+                        <div style={{ marginTop: 16 }}>
+                          <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
+                            Confirmed by several related sensors:
+                          </div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                            {selected.confirmed_signals.map((s) => (
+                              <span
+                                key={s}
+                                style={{
+                                  fontSize: 12,
+                                  padding: "3px 10px",
+                                  borderRadius: 999,
+                                  background: "rgba(251,191,36,0.15)",
+                                  border: "1px solid rgba(251,191,36,0.4)",
+                                  color: "#fcd34d",
+                                }}
+                              >
+                                {friendly(s)}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      <div className="muted" style={{ fontSize: 12, marginTop: 16 }}>
+                        Updated {timeAgo(selected.updated_at)} · AI reconstruction error {selected.reconstruction_error.toFixed(3)}
+                      </div>
+                    </Glass>
+                  </div>
+
+                  {/* Charts + root cause */}
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(340px,1fr))", gap: 20 }}>
+                    <Glass className="card" style={{ gridColumn: "span 2", minWidth: 0 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 12 }}>
+                        <div className="card-title" style={{ margin: 0 }}>Trends</div>
+                        <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                          {chartView === "sensor" && (
+                            <Select
+                              aria-label="Sensor"
+                              size="sm"
+                              value={sensorKey}
+                              onValueChange={setSensorKey}
+                              items={sensorKeys.map((k) => ({ value: k, label: friendly(k) }))}
+                            />
+                          )}
+                          <SegmentedControl
+                            aria-label="Chart view"
+                            size="sm"
+                            value={chartView}
+                            onValueChange={setChartView}
+                            items={[
+                              { value: "health", label: "Health score" },
+                              { value: "sensor", label: "Sensor" },
+                            ]}
+                          />
+                        </div>
+                      </div>
+                      <div style={{ height: 280 }}>
+                        <ResponsiveContainer width="100%" height="100%">
+                          <LineChart data={chartData}>
+                            <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.1)" />
+                            <XAxis dataKey="time" stroke="rgba(255,255,255,0.5)" fontSize={11} />
+                            <YAxis
+                              stroke="rgba(255,255,255,0.5)"
+                              fontSize={11}
+                              domain={chartView === "health" ? [0, 100] : ["auto", "auto"]}
+                            />
+                            <Tooltip contentStyle={tooltipStyle} />
+                            <Line
+                              type="monotone"
+                              dataKey={chartView === "health" ? "health" : "sensor"}
+                              name={chartView === "health" ? "Health score" : friendly(sensorKey)}
+                              stroke={chartView === "health" ? "#22d3ee" : "#a78bfa"}
+                              strokeWidth={3}
+                              dot={false}
+                              isAnimationActive={false}
+                            />
+                          </LineChart>
+                        </ResponsiveContainer>
+                      </div>
+                    </Glass>
+
+                    <Glass className="card" style={{ minWidth: 0 }}>
+                      <div className="card-title">Why? (root cause)</div>
+                      {shap.length > 0 ? (
+                        <div style={{ height: 280 }}>
+                          <ResponsiveContainer width="100%" height="100%">
+                            <BarChart data={shap} layout="vertical" margin={{ left: 0, right: 12 }}>
+                              <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.1)" />
+                              <XAxis type="number" stroke="rgba(255,255,255,0.5)" fontSize={11} />
+                              <YAxis dataKey="name" type="category" width={150} stroke="rgba(255,255,255,0.75)" fontSize={11} />
+                              <Tooltip contentStyle={tooltipStyle} />
+                              <Bar dataKey="impact" name="Impact" fill="#fbbf24" radius={[0, 8, 8, 0]} isAnimationActive={false} />
+                            </BarChart>
+                          </ResponsiveContainer>
+                        </div>
+                      ) : (
+                        <p className="muted" style={{ fontSize: 14, lineHeight: 1.5 }}>
+                          Nothing is wrong, so there is nothing to explain. If a problem appears, the sensors that
+                          caused it will be ranked here.
+                        </p>
+                      )}
+                    </Glass>
+                  </div>
                 </div>
               )}
+            </div>
+          </ScrollArea>
 
-              <div className="h-48">
-                {selectedDevice.shap_drivers && selectedDevice.shap_drivers.length > 0 ? (
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart data={selectedDevice.shap_drivers} layout="vertical">
-                      <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                      <XAxis type="number" stroke="#64748b" fontSize={11} />
-                      <YAxis dataKey="feature" type="category" width={135} stroke="#94a3b8" fontSize={10} />
-                      <Tooltip
-                        contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155", fontSize: "12px" }}
-                      />
-                      <Bar dataKey="impact" name="Deviation Impact (σ)" fill="#f59e0b" radius={[0, 4, 4, 0]} />
-                    </BarChart>
-                  </ResponsiveContainer>
-                ) : (
-                  <div className="h-full flex items-center justify-center text-xs text-slate-500 border border-dashed border-slate-800 rounded-lg">
-                    No active multi-signal anomaly — SHAP drivers populate on escalation.
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        </section>
-      )}
+          {toast && (
+            <Glass
+              role="status"
+              style={{
+                position: "absolute",
+                bottom: 24,
+                left: "50%",
+                transform: "translateX(-50%)",
+                borderRadius: 999,
+                padding: "12px 22px",
+                fontSize: 14,
+                zIndex: 10,
+                maxWidth: "90%",
+              }}
+            >
+              {toast}
+            </Glass>
+          )}
+        </SidebarInset>
+      </SidebarProvider>
 
-      {/* Fault Injection & Benchmark Lab */}
-      <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4">
-          <h3 className="text-base font-semibold flex items-center gap-2">
-            <Zap className="w-4 h-4 text-rose-400" /> Physics-Informed Fault Injection Lab
-          </h3>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <select
-              value={selectedFault}
-              onChange={(e) => setSelectedFault(e.target.value)}
-              className="sm:col-span-2 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm"
-            >
-              {(FAULT_OPTIONS[selectedDevice?.device_type || "MRI"] || []).map((f) => (
-                <option key={f} value={f}>
-                  {f}
-                </option>
-              ))}
-            </select>
-            <input
-              type="number"
-              step="0.002"
-              min="0.002"
-              max="0.05"
-              value={faultSpeed}
-              onChange={(e) => setFaultSpeed(Number(e.target.value))}
-              className="bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono"
-              title="Degradation speed"
-            />
-          </div>
-          <div className="flex flex-wrap gap-3">
-            <button
-              onClick={injectFault}
-              className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-sm font-medium transition"
-            >
-              Inject Physical Fault
-            </button>
-            <button
-              onClick={clearFault}
-              className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-sm font-medium transition"
-            >
-              Restore Healthy Baseline
-            </button>
-            <button
-              onClick={() => switchProducerMode(producerMode === "digital_twin" ? "benchmark_replay" : "digital_twin")}
-              className="px-4 py-2 rounded-lg bg-indigo-600/80 hover:bg-indigo-500 text-sm font-medium transition"
-            >
-              Mode: {producerMode === "digital_twin" ? "Digital Twin" : "Benchmark Replay"}
-            </button>
-          </div>
-          {statusMsg && <p className="text-xs font-mono text-cyan-300">{statusMsg}</p>}
-        </div>
-
-        <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <h3 className="text-base font-semibold flex items-center gap-2">
-              <FlaskConical className="w-4 h-4 text-emerald-400" /> Real Benchmark Validation (C-MAPSS &amp; AI4I)
-            </h3>
-            <button
-              onClick={triggerBenchmarkTrain}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-medium transition"
-            >
-              <RefreshCw className="w-3.5 h-3.5" /> Train &amp; Evaluate
-            </button>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
-            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
-              <div className="text-slate-400">C-MAPSS RMSE</div>
-              <div className="text-lg font-mono font-bold text-cyan-300">
-                {benchmarks.benchmarks?.cmapss_fd001?.rmse_cycles ?? "—"} cyc
-              </div>
-            </div>
-            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
-              <div className="text-slate-400">NASA Asymmetric Score</div>
-              <div className="text-lg font-mono font-bold text-amber-300">
-                {benchmarks.benchmarks?.cmapss_fd001?.nasa_asymmetric_score ?? "—"}
-              </div>
-            </div>
-            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
-              <div className="text-slate-400">Conformal 90% CI (±)</div>
-              <div className="text-lg font-mono font-bold text-slate-200">
-                ±{benchmarks.benchmarks?.cmapss_fd001?.conformal_90_half_width_cycles ?? "—"} cyc
-              </div>
-            </div>
-            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
-              <div className="text-slate-400">AI4I 2020 F1-Score</div>
-              <div className="text-lg font-mono font-bold text-emerald-300">
-                {benchmarks.benchmarks?.ai4i_2020?.f1_score ?? "—"}
-              </div>
-            </div>
-            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
-              <div className="text-slate-400">AI4I False Alarm Rate</div>
-              <div className="text-lg font-mono font-bold text-emerald-300">
-                {benchmarks.benchmarks?.ai4i_2020?.false_alarm_rate ?? "—"}
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* Live Escalated Alert Feed */}
-      <section className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-3">
-        <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 text-amber-400" /> Live Escalated Alert Stream (SSE)
-        </h3>
-        {recentAlerts.length === 0 ? (
-          <p className="text-xs text-slate-500">
-            No escalated multi-signal alerts in the active window. False-alarm suppression gate is active.
+      {/* Fault lab */}
+      <Modal
+        open={labOpen}
+        onOpenChange={setLabOpen}
+        size="md"
+        title="Test a fault"
+        footer={
+          <>
+            <Button onClick={() => setLabOpen(false)}>Cancel</Button>
+            <Button variant="filled" destructive onClick={() => setConfirmOpen(true)}>
+              Start simulation
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: "grid", gap: 18 }}>
+          <p className="muted" style={{ margin: 0, fontSize: 14 }}>
+            Safely simulate a real failure on <b>{selected?.device_id}</b> to see how early MedPulse detects it.
+            Nothing here touches real equipment.
           </p>
-        ) : (
-          <div className="divide-y divide-slate-800 max-h-56 overflow-y-auto">
-            {recentAlerts.slice(0, 8).map((a, idx) => (
-              <div key={`${a.device_id}-${a.timestamp}-${idx}`} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2">
-                  <span className={`px-2 py-0.5 rounded border font-semibold ${severityBadge(a.severity)}`}>
-                    {a.severity}
-                  </span>
-                  <span className="font-mono font-semibold text-slate-200">{a.device_id}</span>
-                  <span className="text-slate-400">HI: {a.health_index.toFixed(1)}</span>
+          <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
+            What kind of failure?
+            <Select aria-label="Fault type" value={selectedFault} onValueChange={setSelectedFault} items={faultList} />
+          </label>
+          <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
+            How fast does it get worse? <b>{faultSpeed < 25 ? "Slow" : faultSpeed < 65 ? "Medium" : "Fast"}</b>
+            <Slider aria-label="Degradation speed" min={5} max={100} value={faultSpeed} onValueChange={setFaultSpeed} />
+          </label>
+        </div>
+      </Modal>
+
+      <Dialog
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        title="Start this simulation?"
+        description={`${selected?.device_id} will begin to degrade. You can restore it any time.`}
+        actions={
+          <>
+            <Button onClick={() => setConfirmOpen(false)}>Cancel</Button>
+            <Button variant="filled" onClick={injectFault}>Start</Button>
+          </>
+        }
+      />
+
+      {/* Alerts */}
+      <Sheet open={alertsOpen} onOpenChange={setAlertsOpen} title="Recent alerts" closeButton snapPoints={[0.5, 0.9]}>
+        <div style={{ padding: "8px 20px 24px", display: "grid", gap: 10 }}>
+          {alerts.length === 0 ? (
+            <p className="muted">No alerts. The false-alarm filter only raises one when several related sensors agree.</p>
+          ) : (
+            alerts.slice(0, 15).map((a, i) => (
+              <div
+                key={`${a.device_id}-${a.timestamp}-${i}`}
+                style={{ display: "grid", gap: 4, padding: "10px 0", borderBottom: "1px solid rgba(255,255,255,0.1)" }}
+              >
+                <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                  <SeverityPill sev={a.severity} />
+                  <b>{a.device_id}</b>
+                  <span className="muted" style={{ fontSize: 12 }}>health {a.health_index.toFixed(0)} · {timeAgo(a.timestamp)}</span>
                 </div>
-                <span className="text-slate-300 truncate max-w-xl">{a.recommendation}</span>
-                <span className="font-mono text-slate-500">{a.timestamp?.slice(11, 19)}</span>
+                <div style={{ fontSize: 13 }}>{a.recommendation}</div>
               </div>
-            ))}
+            ))
+          )}
+        </div>
+      </Sheet>
+
+      {/* Model accuracy */}
+      <Modal
+        open={benchOpen}
+        onOpenChange={setBenchOpen}
+        size="md"
+        title="How accurate is it?"
+        footer={
+          <>
+            <Button onClick={() => setBenchOpen(false)}>Close</Button>
+            <Button variant="filled" loading={training} onClick={train}>
+              Re-train &amp; test
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: "grid", gap: 14, fontSize: 14 }}>
+          <p className="muted" style={{ margin: 0 }}>
+            Scored on real public datasets, not made-up numbers.
+          </p>
+          <div>
+            <b>Predicting remaining life</b> <span className="muted">(NASA turbofan data)</span>
+            <div style={{ display: "flex", gap: 24, marginTop: 8, flexWrap: "wrap" }}>
+              <div><div style={{ fontSize: 26, fontWeight: 700 }}>{bm?.cmapss_fd001?.rmse_cycles ?? "—"}</div><div className="muted" style={{ fontSize: 12 }}>typical error (cycles)</div></div>
+              <div><div style={{ fontSize: 26, fontWeight: 700 }}>{bm?.cmapss_fd001?.mae_cycles ?? "—"}</div><div className="muted" style={{ fontSize: 12 }}>average error</div></div>
+              <div><div style={{ fontSize: 26, fontWeight: 700 }}>±{bm?.cmapss_fd001?.conformal_90_half_width_cycles ?? "—"}</div><div className="muted" style={{ fontSize: 12 }}>90% range</div></div>
+            </div>
           </div>
-        )}
-      </section>
+          <div>
+            <b>Spotting failures</b> <span className="muted">(AI4I 2020 machine data)</span>
+            <div style={{ display: "flex", gap: 24, marginTop: 8 }}>
+              <div><div style={{ fontSize: 26, fontWeight: 700 }}>{bm?.ai4i_2020?.f1_score ?? "—"}</div><div className="muted" style={{ fontSize: 12 }}>F1 score</div></div>
+              <div><div style={{ fontSize: 26, fontWeight: 700 }}>{bm?.ai4i_2020?.false_alarm_rate != null ? `${(bm.ai4i_2020.false_alarm_rate * 100).toFixed(1)}%` : "—"}</div><div className="muted" style={{ fontSize: 12 }}>false alarms</div></div>
+            </div>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }
